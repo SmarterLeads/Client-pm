@@ -148,7 +148,6 @@ export async function fetchAdsCampaignTableState(
         "id, raw_name, display_name, mapped_name, group_name, conversion_type, sort_order, platform, is_active, status, is_primary",
       )
       .eq("client_id", clientId)
-      .eq("is_active", true)
       .order("sort_order", { ascending: true });
     if (convErr) {
       console.warn("[ads-campaign-report] client_conversions:", convErr.message);
@@ -157,25 +156,6 @@ export async function fetchAdsCampaignTableState(
 
     let conversionColumns: GoogleCampaignConversionColumn[] = [];
     let rawNameToBucketKey = new Map<string, string>();
-
-    if (platform === "google") {
-      const convGoogle: BreakdownCfg[] = (convRows ?? [])
-        .filter((r) => isGoogleAdsPlatform(r.platform ?? ""))
-        .map((r) => ({
-          id: r.id,
-          raw_name: r.raw_name ?? "",
-          platform: r.platform ?? "",
-          display_name: r.display_name,
-          mapped_name: r.mapped_name,
-          sort_order: r.sort_order,
-          is_primary: r.is_primary,
-          conversion_type: r.conversion_type ?? "",
-          group_name: r.group_name,
-        }));
-      const prep = prepareGoogleCampaignConversionColumns(convGoogle);
-      conversionColumns = prep.columns;
-      rawNameToBucketKey = prep.rawNameToBucketKey;
-    }
 
     const { data: campaignsRaw, error: cErr } = await supabase
       .from("campaigns")
@@ -243,15 +223,37 @@ export async function fetchAdsCampaignTableState(
       metrics.set(cid, cur);
     }
 
+    const namesWithConversions = new Set<string>();
     const convByCamp = new Map<string, Map<string, number>>();
     for (const r of convDaily) {
       const cid = r.campaign_id;
       const name = (r.event_name ?? "").trim();
       if (!name) continue;
       const n = Number(r.conversions ?? 0);
+      if (n > 0) namesWithConversions.add(name);
       const inner = convByCamp.get(cid) ?? new Map<string, number>();
       inner.set(name, (inner.get(name) ?? 0) + n);
       convByCamp.set(cid, inner);
+    }
+
+    if (platform === "google") {
+      const convGoogle: BreakdownCfg[] = (convRows ?? [])
+        .filter((r) => isGoogleAdsPlatform(r.platform ?? ""))
+        .filter((r) => r.is_active || namesWithConversions.has((r.raw_name ?? "").trim()))
+        .map((r) => ({
+          id: r.id,
+          raw_name: r.raw_name ?? "",
+          platform: r.platform ?? "",
+          display_name: r.display_name,
+          mapped_name: r.mapped_name,
+          sort_order: r.sort_order,
+          is_primary: r.is_primary,
+          conversion_type: r.conversion_type ?? "",
+          group_name: r.group_name,
+        }));
+      const prep = prepareGoogleCampaignConversionColumns(convGoogle);
+      conversionColumns = prep.columns;
+      rawNameToBucketKey = prep.rawNameToBucketKey;
     }
 
     const rows: GoogleCampaignPerfRow[] = [];

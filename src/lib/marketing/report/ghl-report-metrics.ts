@@ -5,6 +5,13 @@ import {
   normalizeBackClinicsSource,
 } from "@/lib/ghl/back-clinics-config";
 import {
+  countDistinctAppointments,
+  countQualifiedLeads,
+  isSpamOrJunkContact,
+  contactLeadTimestamp,
+} from "@/lib/marketing/report/qualified-ghl-leads";
+import { addIsoDays, utcCalendarIso, zonedIsoDate } from "@/lib/marketing/report/report-timezone";
+import {
   bookedAppointmentTag,
   stageLabel,
   type GhlPipelineConfig,
@@ -90,6 +97,9 @@ type ContactRow = {
   source: string | null;
   tags: string[] | null;
   date_added: string | null;
+  lead_date?: string | null;
+  utm_source?: string | null;
+  utm_medium?: string | null;
   appointment_booked_date?: string | null;
   customer_won_date?: string | null;
   consultation_attended_date?: string | null;
@@ -130,6 +140,10 @@ function isBackClinicsClientId(clientId: string): boolean {
   return clientId === BACK_CLINICS_CLIENT_ID;
 }
 
+function periodIso(start: Date, end: Date): { startIso: string; endIso: string } {
+  return { startIso: utcCalendarIso(start), endIso: utcCalendarIso(end) };
+}
+
 function aggregateBackClinicsPeriod(
   opportunities: OppRow[],
   contacts: ContactRow[],
@@ -137,14 +151,16 @@ function aggregateBackClinicsPeriod(
   end: Date,
 ): GhlFourMetrics {
   const totals = emptyMetrics();
+  const { startIso, endIso } = periodIso(start, end);
+  totals.opportunitiesCreated = countQualifiedLeads(contacts, startIso, endIso);
+  totals.bookedAppointments = countDistinctAppointments(
+    opportunities,
+    contacts,
+    startIso,
+    endIso,
+  );
 
   for (const opp of opportunities) {
-    if (inInclusiveRange(opp.created_at_ghl, start, end)) {
-      totals.opportunitiesCreated += 1;
-    }
-    if (inInclusiveRange(opp.appointment_booked_date, start, end)) {
-      totals.bookedAppointments += 1;
-    }
     if (inInclusiveRange(opp.consultation_attended_date, start, end)) {
       totals.consultationAttended += 1;
     }
@@ -155,9 +171,6 @@ function aggregateBackClinicsPeriod(
   }
 
   for (const contact of contacts) {
-    if (inInclusiveRange(contact.appointment_booked_date, start, end)) {
-      totals.bookedAppointments += 1;
-    }
     if (inInclusiveRange(contact.consultation_attended_date, start, end)) {
       totals.consultationAttended += 1;
     }
@@ -184,6 +197,7 @@ function emptyBackClinicsSourceBreakdownRow(
 
 function aggregateBackClinicsSourceBreakdown(
   rows: OppSourceRow[],
+  contacts: ContactRow[],
   start: Date,
   end: Date,
 ): BackClinicsSourceBreakdownRow[] {
@@ -221,7 +235,6 @@ function aggregateBackClinicsSourceBreakdown(
       rawBuckets.set(rawKey, bucket);
     }
 
-    bucket.leads += 1;
     if (inInclusiveRange(opp.appointment_booked_date, start, end)) {
       bucket.appointmentsBooked += 1;
     }
@@ -247,6 +260,18 @@ function aggregateBackClinicsSourceBreakdown(
     normalized.set(source, row);
   }
 
+  for (const contact of contacts) {
+    if (isSpamOrJunkContact(contact.tags)) continue;
+    if (!inInclusiveRange(contactLeadTimestamp(contact), start, end)) continue;
+    const source = normalizeBackClinicsSource(
+      contact.utm_source ?? null,
+      contact.utm_medium ?? null,
+    );
+    const row = normalized.get(source) ?? emptyBackClinicsSourceBreakdownRow(source);
+    row.leads += 1;
+    normalized.set(source, row);
+  }
+
   return Array.from(normalized.values()).sort((a, b) => b.leads - a.leads);
 }
 
@@ -257,19 +282,26 @@ export async function getBackClinicsSourceBreakdown(
 ): Promise<BackClinicsSourceBreakdownRow[]> {
   if (!isBackClinicsClientId(clientId)) return [];
 
-  const { data, error } = await supabase
-    .from("ghl_opportunities")
-    .select(
-      "utm_source, utm_medium, appointment_booked_date, consultation_attended_date, customer_won_date, monetary_value, created_at_ghl",
-    )
-    .eq("client_id", clientId)
-    .gte("created_at_ghl", dateRange.start.toISOString())
-    .lte("created_at_ghl", dateRange.end.toISOString());
+  const startIso = utcCalendarIso(dateRange.start);
+  const endIso = utcCalendarIso(dateRange.end);
+  const data = await fetchPages<OppSourceRow>((from, to) =>
+    supabase
+      .from("ghl_opportunities")
+      .select(
+        "utm_source, utm_medium, appointment_booked_date, consultation_attended_date, customer_won_date, monetary_value, created_at_ghl",
+      )
+      .eq("client_id", clientId)
+      .gte("created_at_ghl", `${addIsoDays(startIso, -1)}T00:00:00.000Z`)
+      .lte("created_at_ghl", `${addIsoDays(endIso, 1)}T23:59:59.999Z`)
+      .order("id", { ascending: true })
+      .range(from, to),
+  );
 
-  if (error) throw error;
+  const contacts = await fetchAllClientContacts(supabase, clientId);
 
   return aggregateBackClinicsSourceBreakdown(
-    (data ?? []) as unknown as OppSourceRow[],
+    data,
+    contacts,
     dateRange.start,
     dateRange.end,
   );
@@ -313,6 +345,14 @@ function buildBackClinicsHeroKpis(
   ];
 }
 
+function torontoYearMonth(now: Date): { year: number; monthIndex: number } {
+  const iso = zonedIsoDate(now);
+  return {
+    year: Number(iso.slice(0, 4)),
+    monthIndex: Number(iso.slice(5, 7)) - 1,
+  };
+}
+
 function buildBackClinicsYtdRows(
   year: number,
   opportunities: OppRow[],
@@ -320,8 +360,7 @@ function buildBackClinicsYtdRows(
   now: Date,
 ): GhlYtdMonthRow[] {
   const rows: GhlYtdMonthRow[] = [];
-  const currentYear = now.getUTCFullYear();
-  const currentMonth = now.getUTCMonth();
+  const { year: currentYear, monthIndex: currentMonth } = torontoYearMonth(now);
 
   for (let monthIndex = 0; monthIndex < 12; monthIndex += 1) {
     const isFutureMonth = year > currentYear || (year === currentYear && monthIndex > currentMonth);
@@ -351,8 +390,9 @@ function monthEndUtc(year: number, monthIndex: number): Date {
 
 function inInclusiveRange(iso: string | null | undefined, start: Date, end: Date): boolean {
   if (!iso) return false;
-  const t = new Date(iso).getTime();
-  return t >= start.getTime() && t <= end.getTime();
+  const day = zonedIsoDate(new Date(iso));
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  return day >= utcCalendarIso(start) && day <= utcCalendarIso(end);
 }
 
 function resolveContactSource(c: ContactRow): string {
@@ -486,9 +526,12 @@ function aggregateMcdLeadSourcePeriod(
   const buckets = emptyLeadSourceBuckets();
   const bookedTag = bookedAppointmentTag(config);
 
-  for (const opp of opportunities) {
-    if (!inInclusiveRange(opp.created_at_ghl, start, end)) continue;
-    const bucketKey = mcdLeadSourceBucketForOpportunity(opp, contactById);
+  for (const contact of contacts) {
+    if (isSpamOrJunkContact(contact.tags)) continue;
+    if (!inInclusiveRange(contactLeadTimestamp(contact), start, end)) continue;
+    const bucketKey = isGoogleAdsContact(contact)
+      ? LEAD_SOURCE_GOOGLE_ADS
+      : LEAD_SOURCE_OTHER;
     buckets.get(bucketKey)!.opportunitiesCreated += 1;
   }
 
@@ -571,10 +614,6 @@ function metricsForOpportunityInPeriod(
   const m = emptyMetrics();
   const createdInPeriod = inInclusiveRange(opp.created_at_ghl, start, end);
 
-  if (createdInPeriod) {
-    m.opportunitiesCreated = 1;
-  }
-
   if (
     !config.closed_tag &&
     config.stages?.closed &&
@@ -631,6 +670,12 @@ function aggregatePeriod(
     totals.patientsClosed = closed.total;
   }
 
+  totals.opportunitiesCreated = countQualifiedLeads(
+    contacts,
+    utcCalendarIso(start),
+    utcCalendarIso(end),
+  );
+
   return { totals };
 }
 
@@ -672,8 +717,7 @@ function buildYtdRows(
   now: Date,
 ): GhlYtdMonthRow[] {
   const rows: GhlYtdMonthRow[] = [];
-  const currentYear = now.getUTCFullYear();
-  const currentMonth = now.getUTCMonth();
+  const { year: currentYear, monthIndex: currentMonth } = torontoYearMonth(now);
 
   for (let monthIndex = 0; monthIndex < 12; monthIndex += 1) {
     const isFutureMonth = year > currentYear || (year === currentYear && monthIndex > currentMonth);
@@ -699,27 +743,13 @@ export async function fetchGhlHeroMetrics(
   config: GhlPipelineConfig,
   referenceDate = new Date(),
 ): Promise<{ current: GhlFourMetrics; prior: GhlFourMetrics }> {
-  const currentYear = referenceDate.getUTCFullYear();
-  const currentMonthStart = monthStartUtc(
-    currentYear,
-    referenceDate.getUTCMonth(),
-  );
-  const currentMonthEnd = new Date(
-    Date.UTC(
-      referenceDate.getUTCFullYear(),
-      referenceDate.getUTCMonth(),
-      referenceDate.getUTCDate(),
-      23,
-      59,
-      59,
-      999,
-    ),
-  );
+  const { year: currentYear, monthIndex: currentMonthIndex } = torontoYearMonth(referenceDate);
+  const todayIso = zonedIsoDate(referenceDate);
+  const currentMonthStart = monthStartUtc(currentYear, currentMonthIndex);
+  const currentMonthEnd = new Date(`${todayIso}T23:59:59.999Z`);
 
-  const priorMonthIndex =
-    referenceDate.getUTCMonth() === 0 ? 11 : referenceDate.getUTCMonth() - 1;
-  const priorMonthYear =
-    referenceDate.getUTCMonth() === 0 ? currentYear - 1 : currentYear;
+  const priorMonthIndex = currentMonthIndex === 0 ? 11 : currentMonthIndex - 1;
+  const priorMonthYear = currentMonthIndex === 0 ? currentYear - 1 : currentYear;
   const priorMonthStart = monthStartUtc(priorMonthYear, priorMonthIndex);
   const priorMonthEnd = monthEndUtc(priorMonthYear, priorMonthIndex);
 
@@ -750,42 +780,71 @@ export async function fetchGhlHeroMetrics(
   return { current, prior };
 }
 
+async function fetchPages<T>(
+  load: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>,
+): Promise<T[]> {
+  const pageSize = 1000;
+  const all: T[] = [];
+  let offset = 0;
+  for (;;) {
+    const { data, error } = await load(offset, offset + pageSize - 1);
+    if (error) throw error;
+    const batch = data ?? [];
+    all.push(...batch);
+    if (batch.length < pageSize) break;
+    offset += pageSize;
+  }
+  return all;
+}
+
+async function fetchAllClientContacts(supabase: SB, clientId: string): Promise<ContactRow[]> {
+  return fetchPages((from, to) =>
+    supabase
+      .from("ghl_contacts")
+      .select(
+        "contact_id, source, tags, date_added, lead_date, utm_source, utm_medium, appointment_booked_date, customer_won_date, consultation_attended_date",
+      )
+      .eq("client_id", clientId)
+      .order("id", { ascending: true })
+      .range(from, to),
+  ) as Promise<ContactRow[]>;
+}
+
 async function fetchGhlReportEntities(
   supabase: SB,
   clientId: string,
   fetchStart: string,
 ) {
-  const [oppRes, contactRes, tagEventsRes] = await Promise.all([
-    supabase
-      .from("ghl_opportunities")
-      .select(
-        "opportunity_id, stage_id, stage_name, status, monetary_value, contact_id, source, created_at_ghl, updated_at_ghl, appointment_booked_date, customer_won_date, consultation_attended_date",
-      )
-      .eq("client_id", clientId)
-      .or(
-        `created_at_ghl.gte.${fetchStart},updated_at_ghl.gte.${fetchStart},appointment_booked_date.gte.${fetchStart},customer_won_date.gte.${fetchStart},consultation_attended_date.gte.${fetchStart}`,
-      ),
-    supabase
-      .from("ghl_contacts")
-      .select(
-        "contact_id, source, tags, date_added, appointment_booked_date, customer_won_date, consultation_attended_date",
-      )
-      .eq("client_id", clientId),
-    supabase
-      .from("ghl_contact_tag_events")
-      .select("contact_id, tag, detected_at")
-      .eq("client_id", clientId)
-      .gte("detected_at", fetchStart),
+  const [opportunities, contacts, tagEvents] = await Promise.all([
+    fetchPages((from, to) =>
+      supabase
+        .from("ghl_opportunities")
+        .select(
+          "opportunity_id, stage_id, stage_name, status, monetary_value, contact_id, source, created_at_ghl, updated_at_ghl, appointment_booked_date, customer_won_date, consultation_attended_date, utm_source, utm_medium",
+        )
+        .eq("client_id", clientId)
+        .or(
+          `created_at_ghl.gte.${fetchStart},updated_at_ghl.gte.${fetchStart},appointment_booked_date.gte.${fetchStart},customer_won_date.gte.${fetchStart},consultation_attended_date.gte.${fetchStart}`,
+        )
+        .order("id", { ascending: true })
+        .range(from, to),
+    ),
+    fetchAllClientContacts(supabase, clientId),
+    fetchPages((from, to) =>
+      supabase
+        .from("ghl_contact_tag_events")
+        .select("contact_id, tag, detected_at")
+        .eq("client_id", clientId)
+        .gte("detected_at", fetchStart)
+        .order("id", { ascending: true })
+        .range(from, to),
+    ),
   ]);
 
-  if (oppRes.error) throw oppRes.error;
-  if (contactRes.error) throw contactRes.error;
-  if (tagEventsRes.error) throw tagEventsRes.error;
-
   return {
-    opportunities: (oppRes.data ?? []) as unknown as OppRow[],
-    contacts: (contactRes.data ?? []) as unknown as ContactRow[],
-    tagEvents: (tagEventsRes.data ?? []) as unknown as TagEventRow[],
+    opportunities: opportunities as unknown as OppRow[],
+    contacts,
+    tagEvents: tagEvents as unknown as TagEventRow[],
   };
 }
 
@@ -797,38 +856,25 @@ export async function fetchGhlReportData(
 ): Promise<GhlReportData> {
   const referenceDate = opts?.referenceDate ?? new Date();
   const useBackClinics = isBackClinicsClientId(clientId);
-  const currentYear = referenceDate.getUTCFullYear();
+  const { year: currentYear, monthIndex: currentMonthIndex } = torontoYearMonth(referenceDate);
   const priorYear = currentYear - 1;
+  const todayIso = zonedIsoDate(referenceDate);
 
   const currentPeriodStart = opts?.windows
     ? new Date(`${opts.windows.currentStart}T00:00:00.000Z`)
-    : monthStartUtc(currentYear, referenceDate.getUTCMonth());
+    : monthStartUtc(currentYear, currentMonthIndex);
   const currentPeriodEnd = opts?.windows
     ? new Date(`${opts.windows.currentEnd}T23:59:59.999Z`)
-    : new Date(
-        Date.UTC(
-          referenceDate.getUTCFullYear(),
-          referenceDate.getUTCMonth(),
-          referenceDate.getUTCDate(),
-          23,
-          59,
-          59,
-          999,
-        ),
-      );
+    : new Date(`${todayIso}T23:59:59.999Z`);
 
+  const priorMonthIndex = currentMonthIndex === 0 ? 11 : currentMonthIndex - 1;
+  const priorMonthYear = currentMonthIndex === 0 ? currentYear - 1 : currentYear;
   const priorPeriodStart = opts?.windows
     ? new Date(`${opts.windows.priorStart}T00:00:00.000Z`)
-    : monthStartUtc(
-        referenceDate.getUTCMonth() === 0 ? currentYear - 1 : currentYear,
-        referenceDate.getUTCMonth() === 0 ? 11 : referenceDate.getUTCMonth() - 1,
-      );
+    : monthStartUtc(priorMonthYear, priorMonthIndex);
   const priorPeriodEnd = opts?.windows
     ? new Date(`${opts.windows.priorEnd}T23:59:59.999Z`)
-    : monthEndUtc(
-        referenceDate.getUTCMonth() === 0 ? currentYear - 1 : currentYear,
-        referenceDate.getUTCMonth() === 0 ? 11 : referenceDate.getUTCMonth() - 1,
-      );
+    : monthEndUtc(priorMonthYear, priorMonthIndex);
 
   const fetchStart = opts?.windows
     ? `${opts.windows.priorStart}T00:00:00.000Z`
@@ -853,10 +899,11 @@ export async function fetchGhlReportData(
       priorPeriodStart,
       priorPeriodEnd,
     );
-    const backClinicsSourceBreakdown = await getBackClinicsSourceBreakdown(
-      supabase,
-      clientId,
-      { start: currentPeriodStart, end: currentPeriodEnd },
+    const backClinicsSourceBreakdown = aggregateBackClinicsSourceBreakdown(
+      opportunities as unknown as OppSourceRow[],
+      contacts,
+      currentPeriodStart,
+      currentPeriodEnd,
     );
 
     return {

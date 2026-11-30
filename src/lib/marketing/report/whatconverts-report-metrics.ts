@@ -10,6 +10,7 @@ import {
   resolveWhatConvertsReportDisplay,
   whatConvertsHeroMetricLabel,
 } from "@/lib/marketing/report/whatconverts-config";
+import { addIsoDays, instantInIsoRange, zonedIsoDate } from "@/lib/marketing/report/report-timezone";
 
 type SB = ReturnType<typeof createServiceClient>;
 
@@ -114,13 +115,13 @@ function isQuotableLead(quotable: string | null | undefined): boolean {
   return v === "yes" || v === "quotable" || v === "true";
 }
 
-/** Inclusive UTC day bounds for TIMESTAMPTZ comparisons. */
+/** Pad one UTC day so America/Toronto calendar days at the edges are included. */
 function windowStartIso(startDate: string): string {
-  return `${startDate}T00:00:00.000Z`;
+  return `${addIsoDays(startDate, -1)}T00:00:00.000Z`;
 }
 
 function windowEndIso(endDate: string): string {
-  return `${endDate}T23:59:59.999Z`;
+  return `${addIsoDays(endDate, 1)}T23:59:59.999Z`;
 }
 
 function aggregateLeadRows(rows: LeadRow[]): WhatConvertsMetrics {
@@ -272,7 +273,7 @@ async function fetchLeadRowsInWindow(
     offset += pageSize;
   }
 
-  return all;
+  return all.filter((row) => instantInIsoRange(row.date_created, startDate, endDate));
 }
 
 export async function fetchWhatConvertsHeroMetrics(
@@ -409,8 +410,9 @@ export async function fetchWhatConvertsYtdRows(
   year: number,
   referenceDate = new Date(),
 ): Promise<WhatConvertsYtdRow[]> {
-  const currentYear = referenceDate.getUTCFullYear();
-  const currentMonth = referenceDate.getUTCMonth();
+  const todayIso = zonedIsoDate(referenceDate);
+  const currentYear = Number(todayIso.slice(0, 4));
+  const currentMonth = Number(todayIso.slice(5, 7)) - 1;
   const out: WhatConvertsYtdRow[] = [];
 
   for (let monthIndex = 0; monthIndex < 12; monthIndex += 1) {
@@ -510,7 +512,7 @@ export async function fetchWhatConvertsReportData(
   whatconvertsConfig: WhatConvertsConfig | null = null,
   referenceDate = new Date(),
 ): Promise<WhatConvertsReportData> {
-  const currentYear = referenceDate.getUTCFullYear();
+  const currentYear = Number(zonedIsoDate(referenceDate).slice(0, 4));
   const priorYear = currentYear - 1;
 
   const display = resolveWhatConvertsReportDisplay(whatconvertsConfig);

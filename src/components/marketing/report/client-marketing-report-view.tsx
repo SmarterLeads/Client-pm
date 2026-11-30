@@ -27,11 +27,12 @@ import { createServiceClient } from "@/lib/supabase/service";
 import { fetchPmReportSidebarGroups } from "@/lib/marketing/client-report-sidebar";
 import {
   type ChannelSummary,
+  type DailyPerfRow,
   type DateWindow,
   type KpiStat,
   buildChartData,
   buildChannelSummary,
-  fetchConfiguredConversionTotals,
+  fetchConversionEventsInRange,
   fetchPurchaseConversionTotals,
   fetchLittleCanadianHeroPurchaseTotals,
   isLittleCanadianClient,
@@ -81,14 +82,13 @@ import {
 import {
   buildChartDataForRows,
   canonicalReportPlatformSlug,
+  displayPlatformLabel,
   fetchCampaignPerformanceRows,
-  fetchConversionTotalsByDisplayPlatform,
   fetchReportTabPlatforms,
   loadActiveConversionPairIndex,
   normalizeReportView,
   filterDailyPerfRowsByTabSlugs,
   platformSlugMatchesRow,
-  sumActiveConversionsForPlatform,
   buildYtdMonthlyTableRows,
   ytdMonthRowsHaveMetrics,
   fetchMetaEcommercePurchasesByMonth,
@@ -104,6 +104,12 @@ import { WhatConvertsReportTab } from "@/components/marketing/report/whatconvert
 import { parseGhlPipelineConfig } from "@/lib/marketing/report/ghl-pipeline-config";
 import { parseWhatConvertsConfig } from "@/lib/marketing/report/whatconverts-config";
 import { fetchGhlReportData } from "@/lib/marketing/report/ghl-report-metrics";
+import {
+  metaConfiguredCountByDate,
+  sumDailyConversions,
+  withAlignedConversions,
+} from "@/lib/marketing/report/align-daily-conversions";
+import { reportWindows, zonedIsoDate } from "@/lib/marketing/report/report-timezone";
 import { fetchWhatConvertsReportData } from "@/lib/marketing/report/whatconverts-report-metrics";
 import {
   fetchAdsCampaignTableState,
@@ -163,7 +169,7 @@ export async function ClientMarketingReportView({
   const rangeParam = rangeSelection.kind;
   const rangeStartParam = rangeSelection.kind === "custom" ? rangeSelection.start : undefined;
   const rangeEndParam = rangeSelection.kind === "custom" ? rangeSelection.end : undefined;
-  const calendarYear = Number(new Date().toISOString().slice(0, 4));
+  const calendarYear = Number(zonedIsoDate(new Date()).slice(0, 4));
   const supabase = createServiceClient();
 
   const report = await fetchClientReportMeta(supabase, slug);
@@ -245,7 +251,16 @@ export async function ClientMarketingReportView({
   const hideTikTokYtdColumns = canonicalReportPlatformSlug(activeView) === "tiktok";
   const priorCalendarYear = calendarYear - 1;
 
-  const [perfRows, ytdPerfAll, ytdPerfPriorYear] = await Promise.all([
+  const eventStart = [
+    windows.priorStart,
+    `${calendarYear}-01-01`,
+    showPriorYearYtd ? `${priorCalendarYear}-01-01` : windows.priorStart,
+  ].sort()[0];
+  const eventEnd =
+    windows.currentEnd > `${calendarYear}-12-31` ? windows.currentEnd : `${calendarYear}-12-31`;
+
+  const [perfRowsRaw, ytdPerfAllRaw, ytdPerfPriorYearRaw, connectionRows, conversionEvents] =
+    await Promise.all([
     fetchDailyPerformance(supabase, report.id, windows.priorStart, windows.currentEnd),
     fetchDailyPerformance(
       supabase,
@@ -261,7 +276,44 @@ export async function ClientMarketingReportView({
           `${priorCalendarYear}-12-31`,
         )
       : Promise.resolve([]),
+    supabase
+      .from("platform_connections")
+      .select("platform, status")
+      .eq("client_id", report.id),
+    fetchConversionEventsInRange(supabase, report.id, eventStart, eventEnd),
   ]);
+  if (connectionRows.error) throw connectionRows.error;
+
+  const microsoftLive = (connectionRows.data ?? []).some((row) => {
+    const status = (row.status ?? "").trim().toLowerCase();
+    return (
+      canonicalReportPlatformSlug(row.platform) === "microsoft" &&
+      (status === "active" || status === "connected")
+    );
+  });
+  const gateMicrosoft = (rows: DailyPerfRow[]) =>
+    microsoftLive
+      ? rows
+      : rows.filter((row) => canonicalReportPlatformSlug(row.platform) !== "microsoft");
+  const metaByDate = metaConfiguredCountByDate(conversionEvents, activeConvPairs.pairSet);
+  const blankMetaRow = (reportDate: string, conversions: number): DailyPerfRow => ({
+    report_date: reportDate,
+    platform: "meta",
+    spend_cents: 0,
+    conversions,
+    impressions: 0,
+    clicks: 0,
+  });
+  const alignPerf = (rows: DailyPerfRow[], start: string, end: string) =>
+    withAlignedConversions(gateMicrosoft(rows), metaByDate, blankMetaRow, { start, end });
+
+  const perfRows = alignPerf(perfRowsRaw, windows.priorStart, windows.currentEnd);
+  const ytdPerfAll = alignPerf(ytdPerfAllRaw, `${calendarYear}-01-01`, `${calendarYear}-12-31`);
+  const ytdPerfPriorYear = alignPerf(
+    ytdPerfPriorYearRaw,
+    `${priorCalendarYear}-01-01`,
+    `${priorCalendarYear}-12-31`,
+  );
   const currentPerf = perfRows.filter((r) => r.report_date >= windows.currentStart);
   const priorPerf = perfRows.filter((r) => r.report_date < windows.currentStart);
 
@@ -622,9 +674,8 @@ export async function ClientMarketingReportView({
       ? fetchGhlReportData(supabase, report.id, report.ghlPipelineConfig!, { windows })
       : Promise.resolve(null);
 
-    const [conversionTotals, purchaseTotals, breakdown, channelConversionsByPlatform, side, ghlOverview] =
+    const [purchaseTotals, breakdown, side, ghlOverview] =
       await Promise.all([
-      fetchConfiguredConversionTotals(supabase, report.id, windows, activeConvPairs),
       purchaseTotalsPromise,
       fetchConversionBreakdownCards(
         supabase,
@@ -634,30 +685,24 @@ export async function ClientMarketingReportView({
         null,
         breakdownFetchOpts,
       ),
-      fetchConversionTotalsByDisplayPlatform(
-        supabase,
-        report.id,
-        windows.currentStart,
-        windows.currentEnd,
-        activeConvPairs,
-      ),
       sidebarGroupsPromise,
       backClinicsGhlOverviewPromise,
     ]);
     backClinicsGhlOverview = ghlOverview;
+    const channelRows = filterDailyPerfRowsByTabSlugs(currentPerf, tabSlugSet);
     heroGated = buildHeroForView(
       activeView,
       currentPerf,
       priorPerf,
-      conversionTotals.current,
-      conversionTotals.prior,
+      sumDailyConversions(currentPerf),
+      sumDailyConversions(priorPerf),
       purchaseTotals,
     );
     conversionBreakdown = breakdown;
     chartData = buildChartData(currentPerf, windows.currentStart, windows.currentEnd);
     channels = buildChannelSummary(
-      filterDailyPerfRowsByTabSlugs(currentPerf, tabSlugSet),
-      channelConversionsByPlatform,
+      channelRows,
+      conversionsByDisplay(channelRows),
     ).filter((c) => c.spend > 0 || c.conversions > 0);
     sidebarGroups = side;
   } else {
@@ -665,9 +710,8 @@ export async function ClientMarketingReportView({
     if (slug === "google") {
       const purchaseTotalsPromise = fetchHeroPurchaseTotals(slug);
 
-      const [convPlat, purchaseTotals, breakdownPlat, googleState, googleCampaignRows, side, googleLocBreakdown] =
+      const [purchaseTotals, breakdownPlat, googleState, googleCampaignRows, side, googleLocBreakdown] =
         await Promise.all([
-        sumActiveConversionsForPlatform(supabase, report.id, windows, activeConvPairs, slug),
         purchaseTotalsPromise,
         fetchConversionBreakdownCards(
           supabase,
@@ -707,8 +751,8 @@ export async function ClientMarketingReportView({
         activeView,
         curPlat,
         priorPlat,
-        convPlat.current,
-        convPlat.prior,
+        sumDailyConversions(curPlat),
+        sumDailyConversions(priorPlat),
         purchaseTotals ?? undefined,
       );
       conversionBreakdown = breakdownPlat;
@@ -724,8 +768,7 @@ export async function ClientMarketingReportView({
         ? fetchPurchaseConversionTotals(supabase, report.id, windows, activeConvPairs, slug)
         : Promise.resolve(null);
 
-      const [convPlat, purchaseTotals, breakdownPlat, msCampaignState, side] = await Promise.all([
-        sumActiveConversionsForPlatform(supabase, report.id, windows, activeConvPairs, slug),
+      const [purchaseTotals, breakdownPlat, msCampaignState, side] = await Promise.all([
         purchaseTotalsPromise,
         fetchConversionBreakdownCards(
           supabase,
@@ -750,8 +793,8 @@ export async function ClientMarketingReportView({
         activeView,
         curPlat,
         priorPlat,
-        convPlat.current,
-        convPlat.prior,
+        sumDailyConversions(curPlat),
+        sumDailyConversions(priorPlat),
         purchaseTotals ?? undefined,
       );
       conversionBreakdown = breakdownPlat;
@@ -764,9 +807,8 @@ export async function ClientMarketingReportView({
     } else {
       const purchaseTotalsPromise = fetchHeroPurchaseTotals(slug);
 
-      const [convPlat, purchaseTotals, breakdownPlat, campRows, side, locBreakdown] =
+      const [purchaseTotals, breakdownPlat, campRows, side, locBreakdown] =
         await Promise.all([
-        sumActiveConversionsForPlatform(supabase, report.id, windows, activeConvPairs, slug),
         purchaseTotalsPromise,
         fetchConversionBreakdownCards(
           supabase,
@@ -811,8 +853,8 @@ export async function ClientMarketingReportView({
         activeView,
         curPlat,
         priorPlat,
-        convPlat.current,
-        convPlat.prior,
+        sumDailyConversions(curPlat),
+        sumDailyConversions(priorPlat),
         purchaseTotals ?? undefined,
       );
       conversionBreakdown = breakdownPlat;
@@ -1211,59 +1253,16 @@ function normalizeRangeSelection(
 }
 
 function getWindows(selection: DateRangeSelection): DateWindow {
-  if (selection.kind === "custom") {
-    const currentStart = selection.start;
-    const currentEnd = selection.end;
-    const days = diffDaysInclusive(currentStart, currentEnd);
-    const priorEndDate = new Date(`${currentStart}T00:00:00.000Z`);
-    priorEndDate.setUTCDate(priorEndDate.getUTCDate() - 1);
-    const priorEnd = isoDate(priorEndDate);
-    const priorStartDate = new Date(`${priorEnd}T00:00:00.000Z`);
-    priorStartDate.setUTCDate(priorStartDate.getUTCDate() - (days - 1));
-    const priorStart = isoDate(priorStartDate);
-    return { currentStart, currentEnd, priorStart, priorEnd };
+  return reportWindows(selection);
+}
+
+function conversionsByDisplay(rows: DailyPerfRow[]): Map<string, number> {
+  const totals = new Map<string, number>();
+  for (const row of rows) {
+    const name = displayPlatformLabel(row.platform);
+    totals.set(name, (totals.get(name) ?? 0) + Number(row.conversions ?? 0));
   }
-
-  if (selection.kind === "last_month") {
-    const now = new Date();
-    const y = now.getUTCFullYear();
-    const m = now.getUTCMonth();
-    const firstThisMonth = new Date(Date.UTC(y, m, 1));
-    const lastPrevMonthEnd = addDaysUTC(firstThisMonth, -1);
-    const currentStart = isoDate(
-      new Date(Date.UTC(lastPrevMonthEnd.getUTCFullYear(), lastPrevMonthEnd.getUTCMonth(), 1)),
-    );
-    const currentEnd = isoDate(lastPrevMonthEnd);
-    const priorEnd = isoDate(addDaysUTC(new Date(`${currentStart}T00:00:00.000Z`), -1));
-    const priorEndDate = new Date(`${priorEnd}T00:00:00.000Z`);
-    const priorStart = isoDate(
-      new Date(Date.UTC(priorEndDate.getUTCFullYear(), priorEndDate.getUTCMonth(), 1)),
-    );
-    return { currentStart, currentEnd, priorStart, priorEnd };
-  }
-
-  const today = new Date();
-  const yesterday = addDaysUTC(today, -1);
-  const currentEnd = isoDate(yesterday);
-  const start = new Date(`${currentEnd}T00:00:00.000Z`);
-
-  if (selection.kind === "last_7") {
-    start.setUTCDate(start.getUTCDate() - 6);
-  } else if (selection.kind === "last_30") {
-    start.setUTCDate(start.getUTCDate() - 29);
-  } else {
-    start.setUTCDate(1);
-  }
-
-  const currentStart = isoDate(start);
-  const currentDays = diffDaysInclusive(currentStart, currentEnd);
-  const priorEndDate = new Date(`${currentStart}T00:00:00.000Z`);
-  priorEndDate.setUTCDate(priorEndDate.getUTCDate() - 1);
-  const priorEnd = isoDate(priorEndDate);
-  const priorStartDate = new Date(`${priorEnd}T00:00:00.000Z`);
-  priorStartDate.setUTCDate(priorStartDate.getUTCDate() - (currentDays - 1));
-  const priorStart = isoDate(priorStartDate);
-  return { currentStart, currentEnd, priorStart, priorEnd };
+  return totals;
 }
 
 function isIsoDate(v?: string): v is string {
@@ -1315,19 +1314,4 @@ async function fetchClientReportMeta(
   };
 }
 
-function isoDate(date: Date): string {
-  return date.toISOString().slice(0, 10);
-}
-
-function diffDaysInclusive(startIso: string, endIso: string): number {
-  const start = new Date(`${startIso}T00:00:00.000Z`);
-  const end = new Date(`${endIso}T00:00:00.000Z`);
-  return Math.floor((end.getTime() - start.getTime()) / 86400000) + 1;
-}
-
-function addDaysUTC(date: Date, days: number): Date {
-  const d = new Date(date);
-  d.setUTCDate(d.getUTCDate() + days);
-  return d;
-}
 
