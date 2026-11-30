@@ -280,15 +280,25 @@ export async function fetchReportTabPlatforms(supabase: SB, clientId: string): P
   const [perfPlatforms, { data: connections, error: connErr }, ghlEligible, whatConvertsEligible] =
     await Promise.all([
     fetchDistinctDailyPerformancePlatforms(supabase, clientId),
-    supabase.from("platform_connections").select("platform").eq("client_id", clientId),
+    supabase.from("platform_connections").select("platform, status").eq("client_id", clientId),
     clientEligibleForGhlReportTab(supabase, clientId),
     clientEligibleForWhatConvertsReportTab(supabase, clientId),
   ]);
   if (connErr) throw connErr;
 
+  const microsoftLive = (connections ?? []).some((row) => {
+    const status = (row.status ?? "").trim().toLowerCase();
+    return (
+      canonicalReportPlatformSlug(row.platform) === "microsoft" &&
+      (status === "active" || status === "connected")
+    );
+  });
+  const visiblePlatforms = (values: Array<string | null | undefined>) =>
+    values.filter((value) => microsoftLive || canonicalReportPlatformSlug(value) !== "microsoft");
+
   const slugSet = collectReportTabSlugsFromRawPlatforms([
-    ...perfPlatforms,
-    ...(connections ?? []).map((row) => row.platform),
+    ...visiblePlatforms(perfPlatforms),
+    ...visiblePlatforms((connections ?? []).map((row) => row.platform)),
   ]);
   if (ghlEligible) slugSet.add("ghl");
   if (whatConvertsEligible) slugSet.add("whatconverts");
@@ -428,14 +438,22 @@ function mergePurchasesIntoYtdRows(
 
 /**
  * Aggregate `daily_performance` rows into January–December totals for `calendarYear`.
- * `asOfIsoDate` (YYYY-MM-DD, UTC) defaults to today; months strictly after that month show as future (UI dashes).
+ * `asOfIsoDate` (YYYY-MM-DD) defaults to today in America/Toronto; months strictly after that month show as future (UI dashes).
  */
 export function buildYtdMonthlyTableRows(
   rows: DailyPerfRow[],
   calendarYear: number,
   options?: BuildYtdMonthlyTableRowsOptions,
 ): YtdMonthTableRow[] {
-  const asOf = (options?.asOfIsoDate ?? new Date().toISOString().slice(0, 10)).slice(0, 10);
+  const asOf = (
+    options?.asOfIsoDate ??
+    new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Toronto",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date())
+  ).slice(0, 10);
   const refYear = parseInt(asOf.slice(0, 4), 10);
   const refMonth0 = parseInt(asOf.slice(5, 7), 10) - 1;
 

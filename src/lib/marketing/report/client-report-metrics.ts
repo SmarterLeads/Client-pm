@@ -1130,15 +1130,21 @@ export async function fetchConversionBreakdownCards(
         .select(
           "id, raw_name, platform, display_name, mapped_name, sort_order, is_primary, conversion_type, group_name, is_active",
         )
-        .eq("client_id", clientId)
-        .eq("is_active", true),
+        .eq("client_id", clientId),
       supabase.from("clients").select("client_type").eq("id", clientId).maybeSingle(),
     ]);
   if (cfgErr) throw cfgErr;
   if (clientErr) throw clientErr;
   const isEcommerceClient = (clientRow?.client_type ?? "").trim().toLowerCase() === "ecommerce";
 
-  const eligibleConfigs = allConfigs ?? [];
+  const eligibleConfigs = (allConfigs ?? []).filter((row) => {
+    if (platformSlug && !platformSlugMatchesRow(row.platform ?? "", platformSlug)) return false;
+    const slug = canonicalReportPlatformSlug(row.platform);
+    // Google and Microsoft headlines use the account conversion total, so inactive
+    // actions such as "Submit lead form" stay in the breakdown.
+    if (slug === "google" || slug === "microsoft") return true;
+    return row.is_active === true;
+  });
   if (!eligibleConfigs.length) {
     return fetchConversionBreakdownFromEventsOnly(
       supabase,
@@ -1642,6 +1648,39 @@ export async function fetchPurchaseConversionTotals(
     priorValue,
     hasPurchaseConversions: true,
   };
+}
+
+export async function fetchConversionEventsInRange(
+  supabase: SB,
+  clientId: string,
+  start: string,
+  end: string,
+) {
+  const pageSize = 1000;
+  const rows: {
+    occurred_on: string;
+    event_count: number;
+    event_name: string;
+    platform: string;
+  }[] = [];
+  let offset = 0;
+  for (;;) {
+    const { data, error } = await supabase
+      .from("conversion_events")
+      .select("occurred_on, event_count, event_name, platform")
+      .eq("client_id", clientId)
+      .gte("occurred_on", start)
+      .lte("occurred_on", end)
+      .order("occurred_on", { ascending: true })
+      .order("id", { ascending: true })
+      .range(offset, offset + pageSize - 1);
+    if (error) throw error;
+    const batch = data ?? [];
+    rows.push(...batch);
+    if (batch.length < pageSize) break;
+    offset += pageSize;
+  }
+  return rows;
 }
 
 export async function fetchConfiguredConversionTotals(
