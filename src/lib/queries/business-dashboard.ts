@@ -6,8 +6,13 @@ import {
 } from "@/lib/clients/mrr-breakdown";
 import { normalizeClientCurrency } from "@/lib/clients/overview-fields";
 import { createClient } from "@/lib/supabase/server";
-import { pm, pmRpc } from "@/lib/supabase/pm";
+import { pm, pmRpc, type AppSupabaseClient } from "@/lib/supabase/pm";
 import { buildMonthlyFinancialRow } from "@/lib/business-dashboard/financials";
+import {
+  mrrCentsToCad,
+  pointInTimeActiveMrr,
+  type ClientMrrHistoryEvent,
+} from "@/lib/business-dashboard/monthly-mrr";
 import type {
   BusinessDashboardAgencyRow,
   BusinessDashboardKpis,
@@ -28,8 +33,6 @@ export type {
   MonthlyFinancialRow,
 } from "@/lib/business-dashboard/types";
 
-const USD_TO_CAD_RATE = 1.35;
-
 const AGENCY_DISPLAY_ORDER: Record<string, number> = {
   "Smarter Leads": 1,
   "Zev Media": 2,
@@ -44,13 +47,6 @@ function agencyDisplayOrder(name: string): number {
 function throwQueryError(query: string, error: { message: string }): never {
   console.error(`[business-dashboard:${query}]`, error.message);
   throw new Error(error.message);
-}
-
-function mrrCentsToCad(cents: number, currency: string): number {
-  if (currency === "USD") {
-    return Math.round(cents * USD_TO_CAD_RATE);
-  }
-  return cents;
 }
 
 function thirtyDaysAgoIso() {
@@ -85,8 +81,9 @@ function formatMonthLabel(monthStart: Date): string {
 function buildMonthlyRange(
   earliestCreatedAt: Date | null,
   maxMonths = 12,
+  now = new Date(),
 ): Date[] {
-  const currentMonthStart = startOfMonth(new Date());
+  const currentMonthStart = startOfMonth(now);
   const rangeFloor = new Date(
     currentMonthStart.getFullYear(),
     currentMonthStart.getMonth() - (maxMonths - 1),
@@ -112,32 +109,86 @@ function buildMonthlyRange(
   return months;
 }
 
+const CLIENT_MRR_HISTORY_PAGE_SIZE = 1000;
+
+type ClientMrrHistoryRow = {
+  id: string;
+  entity_id: string;
+  action: ClientMrrHistoryEvent["action"];
+  changed_at: string;
+  status: string | null;
+  mrr_cents: string | number | null;
+  currency: string | null;
+};
+
+function parseHistoryMrrCents(value: string | number | null): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+/** Status, MRR, and currency only. Full row snapshots can contain other client fields. */
+async function fetchClientMrrHistory(
+  supabase: AppSupabaseClient,
+): Promise<ClientMrrHistoryEvent[]> {
+  const events: ClientMrrHistoryEvent[] = [];
+  let from = 0;
+
+  for (;;) {
+    const { data, error } = await pm(supabase)
+      .from("change_history")
+      .select(
+        "id, entity_id, action, changed_at, status:new_values->>status, mrr_cents:new_values->>mrr_cents, currency:new_values->>currency",
+      )
+      .eq("entity_type", "public.clients")
+      .order("changed_at", { ascending: true })
+      .order("id", { ascending: true })
+      .range(from, from + CLIENT_MRR_HISTORY_PAGE_SIZE - 1)
+      .returns<ClientMrrHistoryRow[]>();
+
+    if (error) throwQueryError("getMonthlyBusinessResults:history", error);
+
+    const page = data ?? [];
+    for (const row of page) {
+      events.push({
+        id: row.id,
+        entityId: row.entity_id,
+        action: row.action,
+        changedAt: row.changed_at,
+        status: row.status,
+        mrrCents: parseHistoryMrrCents(row.mrr_cents),
+        currency: row.currency,
+      });
+    }
+
+    if (page.length < CLIENT_MRR_HISTORY_PAGE_SIZE) break;
+    from += CLIENT_MRR_HISTORY_PAGE_SIZE;
+  }
+
+  return events;
+}
+
 export async function getMonthlyBusinessResults(): Promise<
   BusinessDashboardMonthlyResultRow[]
 > {
   const supabase = await createClient();
+  const now = new Date();
 
-  const { data, error } = await supabase
-    .from("clients")
-    .select("id, status, created_at, updated_at, mrr_cents, currency");
+  const [clientsRes, events] = await Promise.all([
+    supabase.from("clients").select("id, status, created_at, updated_at"),
+    fetchClientMrrHistory(supabase),
+  ]);
 
-  if (error) throwQueryError("getMonthlyBusinessResults", error);
+  if (clientsRes.error) throwQueryError("getMonthlyBusinessResults", clientsRes.error);
 
-  const clients = data ?? [];
-  const currentMonthStart = startOfMonth(new Date());
-  const currentActiveClientCount = clients.filter(
-    (client) => client.status === "active",
-  ).length;
-  const currentActiveMrrCadCents = clients.reduce((sum, client) => {
-    if (client.status !== "active") return sum;
-    return (
-      sum +
-      mrrCentsToCad(
-        client.mrr_cents ?? 0,
-        normalizeClientCurrency(client.currency),
-      )
-    );
-  }, 0);
+  const clients = clientsRes.data ?? [];
+  const existence = clients.map((client) => ({
+    id: client.id,
+    createdAt: client.created_at,
+  }));
 
   const earliestCreatedAt =
     clients.length > 0
@@ -147,15 +198,16 @@ export async function getMonthlyBusinessResults(): Promise<
         }, new Date(clients[0]!.created_at))
       : null;
 
-  return buildMonthlyRange(earliestCreatedAt).map((monthStart) => {
+  return buildMonthlyRange(earliestCreatedAt, 12, now).map((monthStart) => {
     const monthEnd = endOfMonth(monthStart);
     const nextMonthStart = new Date(
       monthStart.getFullYear(),
       monthStart.getMonth() + 1,
       1,
     );
+    const asOf = monthEnd.getTime() > now.getTime() ? now : monthEnd;
+    const pointInTime = pointInTimeActiveMrr(asOf, existence, events);
 
-    let activeClients = 0;
     let newClients = 0;
     let churnedClients = 0;
 
@@ -174,28 +226,16 @@ export async function getMonthlyBusinessResults(): Promise<
       ) {
         churnedClients += 1;
       }
-
-    }
-
-    if (monthStart.getTime() === currentMonthStart.getTime()) {
-      activeClients = currentActiveClientCount;
-    } else {
-      for (const client of clients) {
-        const createdAt = new Date(client.created_at);
-        if (createdAt <= monthEnd && client.status === "active") {
-          activeClients += 1;
-        }
-      }
     }
 
     return {
       monthStart: monthStart.toISOString(),
       monthLabel: formatMonthLabel(monthStart),
-      activeClients,
-      totalMrrCadCents: currentActiveMrrCadCents,
+      activeClients: pointInTime?.activeClients ?? null,
+      totalMrrCadCents: pointInTime?.totalMrrCadCents ?? null,
       newClients,
       churnedClients,
-      isCurrentMonth: monthStart.getTime() === currentMonthStart.getTime(),
+      isCurrentMonth: monthStart.getTime() === startOfMonth(now).getTime(),
     };
   });
 }
