@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --experimental-strip-types --test src/lib/marketing/report/report-metrics.test.ts"
+    "test": "node --experimental-strip-types --test src/lib/marketing/report/report-metrics.test.ts src/lib/business-dashboard/monthly-mrr.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.135.0",

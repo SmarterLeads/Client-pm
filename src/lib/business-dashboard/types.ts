@@ -41,8 +41,10 @@ export type BusinessDashboardAgencyRow = {
 export type BusinessDashboardMonthlyResultRow = {
   monthStart: string;
   monthLabel: string;
-  activeClients: number;
-  totalMrrCadCents: number;
+  /** Null when client history does not cover that month. */
+  activeClients: number | null;
+  /** Null when client history does not cover that month. */
+  totalMrrCadCents: number | null;
   newClients: number;
   churnedClients: number;
   isCurrentMonth: boolean;
