@@ -136,6 +136,12 @@ export type HistoricalYearlyTotal = {
 
 export const HISTORICAL_YEARLY_TOTALS: HistoricalYearlyTotal[] = [
   {
+    year: 2026,
+    totalSales: 420184.32,
+    totalExp: 211615.5,
+    profit: 208568.82,
+  },
+  {
     year: 2025,
     totalSales: 373186.04,
     totalExp: 243894.03,
